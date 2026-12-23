@@ -1,0 +1,12 @@
+# Versions used for the experiments (Python 3.11). Newer versions are expected to work.
+torch==2.11.0
+transformers==5.9.0
+numpy==2.3.5
+pandas==3.0.3
+pyarrow==24.0.0
+# serving the EF verifier
+vllm==0.21.0
+# EF-verifier client and datasets
+litellm==1.86.1
+datasets==2.19.0
+# R2E-Gym at commit 0d94c4e with generation/r2egym_patch/r2egym.patch applied (pip install -e <R2E-Gym>)

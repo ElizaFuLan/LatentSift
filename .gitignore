@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+traj/
+states/
+banks/
+heads/
+scores/
+cascade_*.parquet
+bestk_*.json
+eb_ckpt.jsonl

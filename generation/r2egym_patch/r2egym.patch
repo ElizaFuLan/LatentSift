@@ -1,0 +1,1141 @@
+diff --git a/src/r2egym/agenthub/agent/agent.py b/src/r2egym/agenthub/agent/agent.py
+index bfb7b0f..f1513d5 100644
+--- a/src/r2egym/agenthub/agent/agent.py
++++ b/src/r2egym/agenthub/agent/agent.py
+@@ -201,6 +201,10 @@ class Agent:
+                     kwargs = {}
+                 if "o3" not in self.llm_name and "o4" not in self.llm_name:
+                     kwargs["temperature"] = temperature
++                if using_local and getattr(self, "trajectory_key", None):
++                    # names the trajectory to a state-recording server (LatentSift generation/serve_policy.py);
++                    # sent in the request body, since litellm passes `user` on only for OpenAI's own models
++                    kwargs["extra_body"] = {"user": self.trajectory_key}
+                 response = litellm.completion(
+                     model=self.llm_name,
+                     tools=tools,
+diff --git a/src/r2egym/agenthub/environment/env.py b/src/r2egym/agenthub/environment/env.py
+index 554c55b..d7fa7a9 100644
+--- a/src/r2egym/agenthub/environment/env.py
++++ b/src/r2egym/agenthub/environment/env.py
+@@ -11,6 +11,7 @@ from r2egym.agenthub.action import Action
+ from r2egym.agenthub.utils.log import get_logger
+ from r2egym.agenthub.observation import Observation
+ from r2egym.agenthub.runtime.docker import DockerRuntime
++from r2egym.agenthub.runtime.apptainer import ApptainerRuntime
+ from r2egym.agenthub.agent.commands import ParseCommandBash
+ 
+ cmd_parser = ParseCommandBash()
+@@ -44,9 +45,14 @@ class RepoEnv(gym.Env):
+             #logging.getLogger().setLevel(logging.CRITICAL)  # Disable root logger
+             #logging.disable(logging.CRITICAL)  # Disable all logging
+ 
+-        self.runtime = DockerRuntime(
+-            ds=args.ds, command=["/bin/bash", "-l"], logger=self.logger, backend=backend
+-        )
++        if backend == "apptainer":
++            self.runtime = ApptainerRuntime(
++                ds=args.ds, command="/bin/bash", logger=self.logger, backend=backend
++            )
++        else:
++            self.runtime = DockerRuntime(
++                ds=args.ds, command=["/bin/bash", "-l"], logger=self.logger, backend=backend
++            )
+ 
+         self.args = args
+         self.done = False
+@@ -71,9 +77,14 @@ class RepoEnv(gym.Env):
+         self.state = None
+         self.done = False
+         # also just recreate env again with the same args
+-        self.runtime = DockerRuntime(
+-            ds=self.args.ds, command=["/bin/bash", "-l"], logger=self.logger, backend=self.backend
+-        )
++        if self.backend == "apptainer":
++            self.runtime = ApptainerRuntime(
++                ds=self.args.ds, command="/bin/bash", logger=self.logger, backend=self.backend
++            )
++        else:
++            self.runtime = DockerRuntime(
++                ds=self.args.ds, command=["/bin/bash", "-l"], logger=self.logger, backend=self.backend
++            )
+         return self.observation  # self.get_observation()
+ 
+     def add_commands(self, cmd_files: list[str]):
+diff --git a/src/r2egym/agenthub/run/edit.py b/src/r2egym/agenthub/run/edit.py
+index ac67231..2071b8d 100644
+--- a/src/r2egym/agenthub/run/edit.py
++++ b/src/r2egym/agenthub/run/edit.py
+@@ -9,6 +9,7 @@ from typing import Any, Dict, List, Optional
+ from datetime import datetime
+ import json
+ import concurrent.futures
++import multiprocessing
+ import threading
+ import docker
+ 
+@@ -196,7 +197,7 @@ def runagent(
+     llm_name="gpt-4o",
+     temperature=0,
+     use_fn_calling: bool = True,
+-    backend: str = "kubernetes", # "kubernetes" or "docker"
++    backend: str = "kubernetes", # "kubernetes", "docker", or "apptainer"
+     max_reward_calc_time: int = 300,
+     max_iterations: int = 1,
+     scaffold: str = "r2egym",
+@@ -245,6 +246,10 @@ def runagent(
+ 
+     # Initialize the agent
+     agent = Agent(name="EditAgent", args=agent_args, logger=logger)
++    # '<instance_id>#<rollout_idx>', rollout_idx = run number in exp_name ('..._run3_...') minus one
++    run = re.search(r"_run(\d+)_", exp_name)
++    agent.trajectory_key = "{}#{}".format(
++        ds.get("instance_id") or ds["docker_image"].split("sweb.eval.x86_64.")[-1], int(run.group(1)) - 1 if run else 0)
+ 
+     # run agent editagent
+     try:
+@@ -287,6 +292,20 @@ def runagent(
+     return trajectory.model_dump_json()
+ 
+ 
++_stop = None
++
++
++def _set_stop(event):
++    global _stop
++    _stop = event
++
++
++def _runagent_unless_stopped(**kwargs):
++    if _stop is not None and _stop.is_set():      # after Ctrl-C, tasks already handed to a worker do not run
++        return None
++    return runagent(**kwargs)
++
++
+ def runagent_multiple(
+     dataset: str,
+     split: str,
+@@ -303,7 +322,7 @@ def runagent_multiple(
+     skip_existing: bool = False,
+     temperature: float = 0,
+     use_fn_calling: bool = True,
+-    backend: str = "kubernetes", # "kubernetes" or "docker"
++    backend: str = "kubernetes", # "kubernetes", "docker", or "apptainer"
+     max_reward_calc_time: int = 300,
+     max_iterations: int = 1,
+     scaffold: str = "r2egym",
+@@ -397,11 +416,13 @@ def runagent_multiple(
+         logger.info("Docker image prepull completed.")
+ 
+     # with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
+-    with concurrent.futures.ProcessPoolExecutor(max_workers=max_workers) as executor:
++    stop = multiprocessing.Event()
++    with concurrent.futures.ProcessPoolExecutor(max_workers=max_workers, initializer=_set_stop,
++                                                initargs=(stop,)) as executor:
+         # Submit all tasks to the executor using keyword arguments
+         future_to_image = {
+             executor.submit(
+-                runagent,
++                _runagent_unless_stopped,
+                 ds=ds_entry,
+                 exp_name=exp_name,
+                 max_steps=max_steps,
+@@ -422,18 +443,29 @@ def runagent_multiple(
+         }
+ 
+         with open(jsonl_file, "a") as f:
+-            for future in concurrent.futures.as_completed(future_to_image):
+-                docker_image = future_to_image[
+-                    future
+-                ]  # <-- retrieve that stored docker_image
+-                try:
+-                    result = future.result()
+-                    if result is not None:
+-                        with file_lock:
+-                            f.write(result + "\n")
+-                except Exception as e:
+-                    # Use docker_image from above when logging
+-                    logger.error(f"Exception for Docker image {docker_image}: {e}")
++            if f.tell():                            # start on a new line after a torn last record
++                with open(jsonl_file, "rb") as g:
++                    g.seek(-1, 2)
++                    if g.read(1) != b"\n":
++                        f.write("\n")
++            try:
++                for future in concurrent.futures.as_completed(future_to_image):
++                    docker_image = future_to_image[
++                        future
++                    ]  # <-- retrieve that stored docker_image
++                    try:
++                        result = future.result()
++                        if result is not None:
++                            with file_lock:
++                                f.write(result + "\n")
++                    except Exception as e:
++                        # Use docker_image from above when logging
++                        logger.error(f"Exception for Docker image {docker_image}: {e}")
++            except BaseException:
++                stop.set()                          # on Ctrl-C, the tasks not started yet do not run
++                for future in future_to_image:
++                    future.cancel()
++                raise
+ 
+     logger.info(f"editagent completed on {len(ds_selected)} Docker images.")
+ 
+diff --git a/src/r2egym/agenthub/runtime/apptainer.py b/src/r2egym/agenthub/runtime/apptainer.py
+new file mode 100644
+index 0000000..3376e91
+--- /dev/null
++++ b/src/r2egym/agenthub/runtime/apptainer.py
+@@ -0,0 +1,681 @@
++"""
++Apptainer/Singularity runtime backend for R2E-Gym.
++Mirrors the DockerRuntime public interface.
++
++Strategy (HPC-compatible, no overlay required):
++  1. Pull Docker image once as a SIF file (compressed, cached).
++  2. Build a sandbox directory once from the SIF (extracted, cached).
++  3. Per evaluation: copy sandbox -> per-instance work_dir on /tmp.
++  4. Execute commands with `apptainer exec --writable <work_dir>`.
++  5. Copy files directly on the host (work_dir is a plain directory).
++  6. Cleanup: rm -rf work_dir.
++
++Environment variables:
++  R2EGYM_SIF_DIR   directory for SIF files and sandboxes
++                   (default: ~/.cache/r2egym/sif)
++  R2EGYM_WORK_DIR  parent directory for per-instance work dirs
++                   (default: /tmp)
++"""
++import concurrent.futures
++import contextlib
++import datetime
++import fcntl
++import hashlib
++import json
++import os
++import re
++import shutil
++import subprocess
++import tempfile
++import uuid
++
++
++@contextlib.contextmanager
++def _image_lock(safe_name: str, kind: str):
++    """Serialize SIF pulls and sandbox builds of the same image across threads
++    and processes, so two callers never build into the same target directory.
++    The lock is per (image, kind): different images still build in parallel,
++    and the separate sif/sandbox lock files keep _ensure_sandbox's call to
++    _ensure_sif from deadlocking."""
++    os.makedirs(SIF_DIR, exist_ok=True)
++    lock_path = os.path.join(SIF_DIR, f".{safe_name}.{kind}.lock")
++    with open(lock_path, "w") as lf:
++        fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
++        try:
++            yield
++        finally:
++            fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
++
++from r2egym.agenthub import CMD_TIMEOUT, SKIP_FILES_NEW
++from r2egym.agenthub.runtime.base import ExecutionEnvironment
++from r2egym.agenthub.trajectory.swebench_utils import make_test_spec
++from r2egym.agenthub.utils.log import get_logger
++from r2egym.commit_models.diff_classes import ParsedCommit
++from r2egym.repo_analysis.execution_log_parser import decolor_dict_keys, parse_log_fn
++from r2egym.swesmith.utils import get_test_command
++from swebench.harness.constants import (
++    APPLY_PATCH_FAIL,
++    FAIL_TO_PASS,
++    KEY_INSTANCE_ID,
++    MAP_REPO_VERSION_TO_SPECS,
++    PASS_TO_PASS,
++    RESET_FAILED,
++    TESTS_ERROR,
++    TESTS_TIMEOUT,
++    ResolvedStatus,
++)
++from swebench.harness.grading import get_eval_tests_report, get_resolution_status
++from swebench.harness.log_parsers import MAP_REPO_TO_PARSER, get_eval_type
++from swebench.harness.test_spec.test_spec import TestSpec
++
++DOCKER_PATH = (
++    "/root/.venv/bin:/root/.local/bin:/root/.cargo/bin"
++    ":/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
++)
++
++SIF_DIR = os.environ.get(
++    "R2EGYM_SIF_DIR",
++    os.path.expanduser("~/.cache/r2egym/sif"),
++)
++WORK_PARENT = os.environ.get("R2EGYM_WORK_DIR", "/tmp")
++
++
++def _safe_name(docker_image: str) -> str:
++    return re.sub(r"[^a-zA-Z0-9._-]", "_", docker_image)
++
++
++class ApptainerRuntime(ExecutionEnvironment):
++    """
++    Drop-in replacement for DockerRuntime that runs containers via
++    Apptainer sandboxes.  No overlay/writable-tmpfs required.
++    """
++
++    def __init__(
++        self,
++        ds,
++        repo_path: str = "/testbed",
++        alt_path: str = "/root",
++        docker_image: str = None,
++        command: str = "/bin/bash",
++        logger=None,
++        backend: str = "apptainer",
++        **kwargs,
++    ):
++        assert ds, "Dataset entry must be provided"
++        self.ds = ds
++        self.backend = backend
++        self.repo_path = repo_path
++        self.alt_path = alt_path
++        self.command = command
++
++        # Resolve image name
++        if "docker_image" in ds:
++            ds_image = ds["docker_image"]
++        elif "image_name" in ds:
++            ds_image = ds["image_name"]
++        else:
++            raise ValueError(f"No docker_image/image_name key in ds")
++        self.docker_image = ds_image if not docker_image else docker_image
++
++        self.swebench_verified = "swebench" in self.docker_image
++        self.swesmith = "swesmith" in self.docker_image
++        if self.swesmith:
++            image_name = ds["image_name"].replace("__", "_1776_")
++            self.swebench_verified = False
++            self.docker_image = f"jyangballin/{image_name}:latest"
++
++        if self.swebench_verified:
++            self.test_spec = make_test_spec(ds)
++
++        self.repo_name = (
++            ds["repo"]
++            if (self.swebench_verified or self.swesmith)
++            else ds["repo_name"]
++        )
++        if not self.swesmith:
++            self.commit_json = (
++                ds["parsed_commit"]
++                if self.swebench_verified
++                else ds["parsed_commit_content"]
++            )
++            self.commit = ParsedCommit(**json.loads(self.commit_json))
++
++        self.logger = logger if logger is not None else get_logger("ApptainerRuntime")
++
++        # Use docker_image as container_name alias for compatibility
++        self.container_name = self._make_work_name(self.docker_image)
++        self.work_dir = None  # set by start_container
++
++        # Ensure SIF + sandbox cached, then start
++        self.sandbox_dir = self._ensure_sandbox(self.docker_image)
++        self.start_container(self.docker_image, command, self.container_name)
++
++        self.setup_env()
++        self.logger.info("Apptainer environment initialised")
++        self.logger.info("repo name: %s", self.repo_name)
++        self.logger.info("Docker image: %s", self.docker_image)
++        self.logger.info("work_dir: %s", self.work_dir)
++
++    # ------------------------------------------------------------------ #
++    # Lifecycle
++    # ------------------------------------------------------------------ #
++
++    @staticmethod
++    def _make_work_name(image_name: str) -> str:
++        pid = str(os.getpid())
++        ts = str(datetime.datetime.now())
++        h = hashlib.sha256((ts + pid).encode()).hexdigest()[:8]
++        safe = re.sub(r"[^a-zA-Z0-9]", "-", image_name)[-20:]
++        return f"r2e-{safe}-{h}"
++
++    def _ensure_sif(self, docker_image: str) -> str:
++        os.makedirs(SIF_DIR, exist_ok=True)
++        sif_path = os.path.join(SIF_DIR, f"{_safe_name(docker_image)}.sif")
++        if os.path.exists(sif_path):
++            self.logger.info("SIF cache hit: %s", sif_path)
++            return sif_path
++        with _image_lock(_safe_name(docker_image), "sif"):
++            if os.path.exists(sif_path):        # built while we waited
++                return sif_path
++            # pull to a tmp path + atomic rename: a concurrent cache-hit
++            # reader must never see a partially written SIF
++            tmp_path = f"{sif_path}.tmp.{os.getpid()}"
++            self.logger.info("Pulling %s -> %s", docker_image, sif_path)
++            try:
++                result = subprocess.run(
++                    [
++                        "apptainer", "pull", "--disable-cache",
++                        tmp_path, f"docker://{docker_image}",
++                    ],
++                    capture_output=True,
++                    text=True,
++                    timeout=1800,
++                )
++                if result.returncode != 0:
++                    raise RuntimeError(
++                        f"apptainer pull failed for {docker_image}:\n{result.stderr}"
++                    )
++                os.replace(tmp_path, sif_path)
++            finally:
++                if os.path.exists(tmp_path):
++                    os.remove(tmp_path)
++        return sif_path
++
++    def _ensure_sandbox(self, docker_image: str) -> str:
++        """Build and cache a sandbox directory from the Docker image.
++
++        Both the existence check and the build run under a per-image lock,
++        and the build lands in a tmp dir renamed into place only when
++        complete -- so a cache hit can never observe a half-built sandbox."""
++        os.makedirs(SIF_DIR, exist_ok=True)
++        sandbox_path = os.path.join(SIF_DIR, f"{_safe_name(docker_image)}_sandbox")
++        if os.path.isdir(sandbox_path):
++            self.logger.info("Sandbox cache hit: %s", sandbox_path)
++            return sandbox_path
++        with _image_lock(_safe_name(docker_image), "sandbox"):
++            if os.path.isdir(sandbox_path):    # built while we waited
++                return sandbox_path
++            sif_path = self._ensure_sif(docker_image)
++            tmp_path = f"{sandbox_path}.tmp.{os.getpid()}"
++            self.logger.info("Building sandbox %s", sandbox_path)
++            try:
++                result = subprocess.run(
++                    ["apptainer", "build", "--sandbox", tmp_path, sif_path],
++                    capture_output=True,
++                    text=True,
++                    timeout=600,
++                )
++                if result.returncode != 0:
++                    raise RuntimeError(
++                        f"apptainer build --sandbox failed:\n{result.stderr}"
++                    )
++                os.rename(tmp_path, sandbox_path)
++            finally:
++                if os.path.isdir(tmp_path):
++                    shutil.rmtree(tmp_path, ignore_errors=True)
++        return sandbox_path
++
++    def start_container(
++        self, docker_image: str, command: str, instance_name: str, **kwargs
++    ):
++        """Copy the cached sandbox to a fresh per-instance work directory."""
++        work_dir = os.path.join(WORK_PARENT, f"r2e_{instance_name}")
++        # Copying the cached sandbox is the main per-execution cost. With
++        # R2E_SANDBOX_CACHE set (e.g. a tmpfs path), the base sandbox is staged
++        # there once per image and later copies are local.
++        src = self.sandbox_dir
++        cache_root = os.environ.get("R2E_SANDBOX_CACHE")
++        if cache_root:
++            local = os.path.join(cache_root, os.path.basename(self.sandbox_dir))
++            if not os.path.isdir(local):
++                os.makedirs(cache_root, exist_ok=True)
++                tmp = f"{local}.tmp.{os.getpid()}"
++                self.logger.info("Staging sandbox into %s", cache_root)
++                try:
++                    shutil.copytree(self.sandbox_dir, tmp, symlinks=True)
++                    os.rename(tmp, local)      # atomic; a racing worker sees
++                except FileExistsError:        # either nothing or a complete tree
++                    shutil.rmtree(tmp, ignore_errors=True)
++                except Exception as e:
++                    shutil.rmtree(tmp, ignore_errors=True)
++                    self.logger.warning("Sandbox staging failed (%r); copying from the cache", e)
++                    local = None
++            if local and os.path.isdir(local):
++                src = local
++        try:
++            self.logger.info("Copying sandbox -> %s (may take 10-30s)", work_dir)
++            shutil.copytree(src, work_dir, symlinks=True)
++            # --writable sandboxes do not get the host /etc/hosts bind, and some
++            # images have no localhost entry, which breaks tests that bind to
++            # "localhost".
++            try:
++                hosts = os.path.join(work_dir, "etc", "hosts")
++                with open(hosts, "w") as hf:
++                    hf.write("127.0.0.1\tlocalhost\n::1\tlocalhost\n")
++            except Exception as he:
++                self.logger.warning("Could not write /etc/hosts in sandbox: %r", he)
++            # The same applies to /etc/resolv.conf; copy the host's resolver
++            # config so DNS behaves as under Docker.
++            try:
++                resolv = os.path.join(work_dir, "etc", "resolv.conf")
++                shutil.copyfile("/etc/resolv.conf", resolv)
++            except Exception as re_:
++                self.logger.warning("Could not write /etc/resolv.conf in sandbox: %r", re_)
++            self.work_dir = work_dir
++            self.logger.info("Work dir ready: %s", work_dir)
++        except Exception as e:
++            self.logger.error("Failed to copy sandbox: %s", repr(e))
++            if os.path.exists(work_dir):
++                shutil.rmtree(work_dir, ignore_errors=True)
++            raise
++
++    def stop_container(self):
++        if self.work_dir and os.path.exists(self.work_dir):
++            try:
++                shutil.rmtree(self.work_dir, ignore_errors=True)
++                self.logger.info("Removed work dir: %s", self.work_dir)
++            except Exception as e:
++                self.logger.error("Failed to remove work dir: %s", repr(e))
++            finally:
++                self.work_dir = None
++
++    def reset(self):
++        self.stop_container()
++        self.start_container(self.docker_image, self.command, self.container_name)
++
++    def close(self):
++        self.stop_container()
++
++    # ------------------------------------------------------------------ #
++    # Execution
++    # ------------------------------------------------------------------ #
++
++    def run(
++        self,
++        code: str,
++        timeout: int = CMD_TIMEOUT,
++        args: str = "",
++        workdir=None,
++        type: str = None,
++    ) -> tuple:
++        exec_workdir = self.repo_path if workdir is None else workdir
++        command = f"timeout {timeout} {code} {args}"
++        try:
++            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
++                future = executor.submit(
++                    subprocess.run,
++                    [
++                        "apptainer", "exec",
++                        "--writable",
++                        # Configured bind paths do not exist inside these images and
++                        # would add mount warnings to every command's output; all work
++                        # happens inside work_dir.
++                        "--no-mount", "home,bind-paths",
++                        "--pwd", exec_workdir,
++                        "--env", f"PATH={DOCKER_PATH}",
++                        self.work_dir,
++                        "/bin/sh", "-c", command,
++                    ],
++                    # stderr is merged into stdout to keep the chronological order the
++                    # SWE-bench log parser expects (as DockerRuntime streams it).
++                    stdout=subprocess.PIPE,
++                    stderr=subprocess.STDOUT,
++                    text=True,
++                    timeout=timeout + 10,
++                )
++                result = future.result(timeout=timeout + 15)
++
++            output = result.stdout
++            exit_code = result.returncode
++
++            if exit_code == 124:
++                self.logger.error("Internal timeout: %ds", timeout)
++                return f"The command took too long to execute (>{timeout}s)", "-1"
++            if exit_code != 0:
++                self.logger.error("Error: Exit code %d\n%s", exit_code, output)
++                return output, f"Error: Exit code {exit_code}"
++
++            output = re.sub(r"\x1b\[[0-9;]*m|\r", "", output)
++            return output, str(exit_code)
++
++        except concurrent.futures.TimeoutError:
++            self.logger.error("Timeout: %ds", timeout)
++            return f"The command took too long to execute (>{timeout}s)", "-1"
++        except Exception as e:
++            return f"Error: {repr(e)}", "-1"
++
++    def copy_to_container(self, src_path: str, dest_path: str):
++        """
++        Copy a host file into the work_dir (plain directory, no apptainer needed).
++        dest_path is an absolute path inside the container.
++        """
++        host_dest = self.work_dir + dest_path
++        os.makedirs(os.path.dirname(host_dest), exist_ok=True)
++        shutil.copy2(src_path, host_dest)
++
++    # ------------------------------------------------------------------ #
++    # Environment setup  (same logic as DockerRuntime)
++    # ------------------------------------------------------------------ #
++
++    # The images do not ship chardet, which DockerRuntime pip-installs online at
++    # every start. Here it is installed offline from a local wheel, and setup
++    # fails if the import still does not work.
++    CHARDET_WHEEL = (
++        os.path.join(
++        os.environ.get("R2EGYM_SIF_DIR", os.path.expanduser("~/.cache/r2egym/sif")),
++        "wheels", "chardet-4.0.0-py2.py3-none-any.whl")
++    )
++
++    def _install_chardet_offline(self, pip_cmd="python -m pip"):
++        name = os.path.basename(self.CHARDET_WHEEL)
++        if not os.path.isfile(self.CHARDET_WHEEL):
++            raise RuntimeError(f"{self.CHARDET_WHEEL} not found: download {name} from PyPI into that directory")
++        self.copy_to_container(self.CHARDET_WHEEL, f"/{name}")
++        self.run(f"{pip_cmd} install --no-index /{name}")
++        out, code = self.run('python -c "import chardet"')
++        if str(code) != "0":
++            raise RuntimeError(
++                f"chardet unavailable after offline install @ {self.docker_image}: {out[:200]}"
++            )
++
++    def setup_env_swebench(self):
++        try:
++            self.run("chmod +x /run_tests.sh")
++            self.alt_path = "/"
++            self.run("ln -s /opt/miniconda3/envs/testbed /root/.venv")
++        except Exception as e:
++            self.logger.error(
++                "Error setting up swebench env: %s @ %s", repr(e), self.docker_image
++            )
++        self._install_chardet_offline()  # fail-fast: must NOT be swallowed
++
++    def setup_env_swesmith(self):
++        try:
++            commit_id = self.ds["base_commit"]
++            self.run("git fetch")
++            self.run(f"git checkout {commit_id}")
++            test_command, _ = get_test_command(self.ds)
++            eval_script_content = "\n".join([
++                "#!/bin/bash",
++                "set -uxo pipefail",
++                "source /opt/miniconda3/bin/activate",
++                "conda activate testbed",
++                "cd testbed/",
++                ": '>>>>> Start Test Output'",
++                test_command,
++                ": '>>>>> End Test Output'",
++            ]) + "\n"
++            with tempfile.NamedTemporaryFile(mode="w", delete=False, suffix=".sh") as tmp:
++                tmp.write(eval_script_content)
++                tmp_path = tmp.name
++            self.copy_to_container(tmp_path, "/run_tests.sh")
++            os.unlink(tmp_path)
++            self.run("chmod +x /run_tests.sh")
++            self.run("ln -s /opt/miniconda3/envs/testbed /root/.venv")
++            self.run('echo \'export PATH="/usr/local/bin:$PATH"\' >> ~/.bashrc')
++        except Exception as e:
++            self.logger.error("Error setting up swesmith env: %s", repr(e))
++        self._install_chardet_offline()  # fail-fast: must NOT be swallowed
++
++    def setup_env(self):
++        if self.swebench_verified:
++            return self.setup_env_swebench()
++        if self.swesmith:
++            return self.setup_env_swesmith()
++        try:
++            self.run(f"ln -s {self.repo_path}/.venv {self.alt_path}/.venv")
++            self.run(
++                f"ln -s {self.repo_path}/.venv/bin/python"
++                f" {self.alt_path}/.local/bin/python"
++            )
++            self.run(
++                f"ln -s {self.repo_path}/.venv/bin/python"
++                f" {self.alt_path}/.local/bin/python3"
++            )
++            self.run(
++                f"find {self.repo_path}/.venv/bin -type f -executable"
++                f" -exec ln -sf {{}} {self.alt_path}/.local/bin/ \\;"
++            )
++            self.run("find . -name '*.pyc' -delete")
++            self.run("find . -name '__pycache__' -exec rm -rf {} +")
++            self.run("find /r2e_tests -name '*.pyc' -delete")
++            self.run("find /r2e_tests -name '__pycache__' -exec rm -rf {} +")
++            for skip_file in SKIP_FILES_NEW:
++                self.run(f"mv {self.repo_path}/{skip_file} {self.alt_path}/{skip_file}")
++            self.run(f"mv /r2e_tests {self.alt_path}/r2e_tests")
++            self.run(f"ln -s {self.alt_path}/r2e_tests {self.repo_path}/r2e_tests")
++        except Exception as e:
++            self.logger.error("Error setting up r2e env: %s", repr(e))
++        self._install_chardet_offline(pip_cmd="uv pip")  # fail-fast: must NOT be swallowed
++
++    # ------------------------------------------------------------------ #
++    # Task helpers
++    # ------------------------------------------------------------------ #
++
++    def get_task_instruction(self) -> str:
++        try:
++            content = self.ds["problem_statement"]
++            return re.search(r"\[ISSUE\](.*)\[/ISSUE\]", content, re.DOTALL).group(1)
++        except Exception:
++            return self.ds["problem_statement"]
++
++    def get_patch(self) -> str:
++        output, _ = self.run("git add -A && git diff --cached")
++        return output
++
++    def apply_patch(self, patch: str) -> tuple:
++        patch_path = os.path.join("/tmp", f"{self.container_name}_{uuid.uuid4()}.patch")
++        with open(patch_path, "w") as f:
++            f.write(patch)
++        self.copy_to_container(patch_path, f"/{patch_path}")
++        output, error_code = self.run(f"git apply --whitespace=fix /{patch_path}")
++        return output, error_code
++
++    def reverse_patch(self, patch: str) -> tuple:
++        patch_path = os.path.join(
++            "/tmp",
++            f"{self.container_name}_{datetime.datetime.now().strftime('%Y%m%d_%H%M%S')}.patch",
++        )
++        with open(patch_path, "w") as f:
++            f.write(patch)
++        self.copy_to_container(patch_path, f"/{patch_path}")
++        output, error_code = self.run(f"git apply -R /{patch_path}")
++        return output, error_code
++
++    def run_tests(self, timeout: int = 300) -> tuple:
++        output, error_code = self.run(
++            f"bash {self.alt_path}/run_tests.sh", timeout=timeout
++        )
++        output = re.sub(r"\x1b\[[0-9;]*m|\r", "", output)
++        return output, error_code
++
++    def checkout(self, commit_hash: str) -> tuple:
++        return self.run(f"git checkout {commit_hash}")
++
++    def create_file(self, file_path: str, content: str) -> None:
++        uid = uuid.uuid4()
++        tmp_path = os.path.join("/tmp", f"r2e_file_{uid}")
++        with open(tmp_path, "w") as f:
++            f.write(content)
++        self.copy_to_container(tmp_path, file_path)
++        os.unlink(tmp_path)
++
++    def start_new_branch(self, branch_name: str = "exp") -> tuple:
++        self.run("git config --global user.email 'you@example.com'")
++        self.run("git config --global user.name 'Your Name'")
++        output, error_code = self.run("git rev-parse HEAD")
++        self.current_commit = output.strip()
++        return output, error_code
++
++    def commit_after_step(self, step_idx: int) -> tuple:
++        self.run("git add .")
++        return self.run(f"git commit -m '{step_idx}'")
++
++    def undo_last_commit(self) -> tuple:
++        return self.run("git reset --hard HEAD~1")
++
++    def get_current_commit_hash(self) -> str:
++        output, _ = self.run("git rev-parse HEAD")
++        return output.strip()
++
++    def soft_git_reset(self) -> tuple:
++        return self.run(f"git reset --soft {self.current_commit}")
++
++    def run_swebv_regression(
++        self, run_tests_regression: str = None, timeout: int = 300
++    ) -> str:
++        if run_tests_regression is None:
++            run_tests_regression = self.ds["run_tests_regression"]
++        with tempfile.NamedTemporaryFile("w", suffix=".sh") as f:
++            f.write(run_tests_regression)
++            f.flush()
++            self.copy_to_container(f.name, "/run_tests_regression.sh")
++        self.run("chmod +x /run_tests_regression.sh")
++        output, _ = self.run("/run_tests_regression.sh", timeout=timeout)
++        return output
++
++    # ------------------------------------------------------------------ #
++    # Reward / grading
++    # ------------------------------------------------------------------ #
++
++    def get_logs_eval(self, test_spec: TestSpec, content: str) -> tuple:
++        repo = test_spec.repo
++        version = test_spec.version
++        log_parser = MAP_REPO_TO_PARSER[repo]
++        test_cmd = MAP_REPO_VERSION_TO_SPECS[repo][version]["test_cmd"]
++        if isinstance(test_cmd, list):
++            test_cmd = test_cmd[-1]
++        bad_codes = [
++            c
++            for c in [APPLY_PATCH_FAIL, RESET_FAILED, TESTS_ERROR, TESTS_TIMEOUT]
++            if c in content
++        ]
++        if bad_codes:
++            self.logger.error("Bad code found in log: %s", bad_codes)
++            return {}, False
++        content = content.split(test_cmd)[-1]
++        self.logger.info("Using swebench log_parser for repo: %s", repo)
++        return log_parser(content, test_spec), True
++
++    def parse_logs(self, log_output: str) -> dict:
++        if self.swebench_verified:
++            parsed_output, _ = self.get_logs_eval(self.test_spec, log_output)
++            return parsed_output
++        return parse_log_fn(f"{self.repo_name}")(log_output)
++
++    def reset_swesmith_tests(self):
++        from swebench.harness.constants import FAIL_TO_PASS as F2P, PASS_TO_PASS as P2P
++        f2p_files = list(set([x.split("::", 1)[0] for x in self.ds[F2P]]))
++        p2p_files = list(set([x.split("::", 1)[0] for x in self.ds[P2P]]))
++        all_files = [
++            f
++            for f in set(f2p_files + p2p_files)
++            if (os.path.basename(f).startswith("test_") and f.endswith(".py"))
++            or f.endswith("_test.py")
++        ]
++        commit_id = self.ds["base_commit"]
++        reset_cmd = (
++            f'printf "%s\\n" {" ".join(all_files)} | '
++            f'xargs -n1 -I{{}} git checkout {commit_id} -- "{{}}" 2>/dev/null'
++        )
++        self.run(reset_cmd)
++
++    def _calculate_reward_swebench(self, get_test_output=False, timeout: int = 300):
++        out, _ = self.run("/run_tests.sh", timeout=timeout)
++        eval_status_map, _ = self.get_logs_eval(self.test_spec, out)
++        eval_ref = {
++            KEY_INSTANCE_ID: self.test_spec.instance_id,
++            FAIL_TO_PASS: self.test_spec.FAIL_TO_PASS,
++            PASS_TO_PASS: self.test_spec.PASS_TO_PASS,
++        }
++        report = get_eval_tests_report(
++            eval_status_map, eval_ref, eval_type=get_eval_type(self.test_spec)
++        )
++        success = get_resolution_status(report) == ResolvedStatus.FULL.value
++        if get_test_output:
++            return success, out
++        return int(success)
++
++    def _calculate_reward_swesmith(self, get_test_output=False, timeout: int = 300):
++        self.reset_swesmith_tests()
++        output, _ = self.run("/run_tests.sh", timeout=timeout)
++        parse = self.parse_logs(output)
++        from swebench.harness.constants import FAIL_TO_PASS as F2P, PASS_TO_PASS as P2P
++        fail2pass = [".".join(ln.split("::")[1:]) for ln in self.ds[F2P]]
++        pass2pass = [".".join(ln.split("::")[1:]) for ln in self.ds[P2P]]
++        if not parse:
++            return 0.0
++        for test_name in fail2pass:
++            if test_name not in parse:
++                matching = next((k for k in parse if test_name in k), None)
++                if matching is None:
++                    return 0.0
++                if parse[matching] != "PASSED":
++                    return 0.0
++            elif parse[test_name] != "PASSED":
++                return 0.0
++        for test_name in pass2pass:
++            if test_name not in parse:
++                matching = next((k for k in parse if test_name in k), None)
++                if matching is None:
++                    return 0.0
++                test_name = matching
++            if parse[test_name] != "PASSED":
++                return 0.0
++        return 1.0
++
++    def _calculate_reward_r2e(self, get_test_output=False, timeout: int = 300):
++        output, _ = self.run_tests(timeout=timeout)
++        parse = self.parse_logs(output)
++        parse = decolor_dict_keys(parse)
++        try:
++            expected_json = self.ds["expected_output_json"]
++        except Exception:
++            out2, _ = self.run(f"cat /{self.alt_path}/expected_test_output.json")
++            expected_json = out2
++        expected = decolor_dict_keys(json.loads(expected_json))
++        parse = {k.split(" - ")[0]: parse[k] for k in sorted(parse)}
++        expected = {k.split(" - ")[0]: expected[k] for k in sorted(expected)}
++        if len(parse) != len(expected):
++            reward = 0.0
++        else:
++            match = all(
++                k in expected and parse[k] == expected[k] for k in parse if k
++            )
++            reward = 1.0 if match else 0.0
++        if get_test_output:
++            return reward, output
++        return reward
++
++    def _calculate_reward(self, get_test_output=False, timeout: int = 300):
++        if self.swebench_verified:
++            return self._calculate_reward_swebench(
++                get_test_output=get_test_output, timeout=timeout
++            )
++        if self.swesmith:
++            return self._calculate_reward_swesmith(
++                get_test_output=get_test_output, timeout=timeout
++            )
++        return self._calculate_reward_r2e(
++            get_test_output=get_test_output, timeout=timeout
++        )
+diff --git a/src/r2egym/agenthub/utils/utils.py b/src/r2egym/agenthub/utils/utils.py
+index f136edd..d03daad 100644
+--- a/src/r2egym/agenthub/utils/utils.py
++++ b/src/r2egym/agenthub/utils/utils.py
+@@ -11,7 +11,7 @@ from datetime import datetime
+ from fire import Fire
+ from r2egym.commit_models.diff_classes import ParsedCommit
+ import numpy as np
+-from huggingface_hub import create_repo, upload_folder, HfFolder
++from huggingface_hub import create_repo, upload_folder
+ import os
+ from transformers import AutoModelForCausalLM, AutoTokenizer
+ import subprocess
+diff --git a/src/r2egym/agenthub/verifiers/run_eb_verifier.py b/src/r2egym/agenthub/verifiers/run_eb_verifier.py
+index 3e4492b..683e87c 100644
+--- a/src/r2egym/agenthub/verifiers/run_eb_verifier.py
++++ b/src/r2egym/agenthub/verifiers/run_eb_verifier.py
+@@ -1,4 +1,6 @@
+ import glob
++import json
++import os
+ 
+ import fire
+ 
+@@ -14,17 +16,40 @@ def process_trajectories_to_verifier_format(
+     traj_files = glob.glob(traj_file_glob)
+     for traj_file in traj_files:
+         trajectories: list[Trajectory] = []
++        unreadable = []                     # lines that are not JSON, e.g. a torn last line of an interrupted run
+         with open(traj_file, "r") as f:
+             for line in f:
++                try:
++                    json.loads(line)
++                except ValueError:
++                    if line.strip():
++                        unreadable.append(line.rstrip("\n"))
++                    continue
+                 trajectories.append(Trajectory.model_validate_json(line))
++        if unreadable:
++            print(f"{traj_file}: {len(unreadable)} line(s) that are not JSON are skipped and kept as they are", flush=True)
+ 
+         trajectories = trajectories
+-        trajectories = add_regression_output(trajectories, max_workers=max_workers)
+-        trajectories = add_reproduction_tests(trajectories, max_workers=max_workers)
++        # written after each stage, so a stopped run keeps its regression results
++        def _flush():
++            tmp = traj_file + ".tmp"
++            with open(tmp, "w") as f:
++                for traj in trajectories:
++                    f.write(traj.model_dump_json() + "\n")
++                for line in unreadable:
++                    f.write(line + "\n")
++            os.replace(tmp, traj_file)      # atomic: a kill cannot truncate
++
++        if all(t.regression_test_output for t in trajectories):
++            print("[ckpt] regression already present, skipping stage", flush=True)
++        else:
++            trajectories = add_regression_output(trajectories, max_workers=max_workers)
++            _flush()
++            print("[ckpt] regression written", flush=True)
+ 
+-        with open(traj_file, "w") as f:
+-            for traj in trajectories:
+-                f.write(traj.model_dump_json() + "\n")
++        trajectories = add_reproduction_tests(trajectories, max_workers=max_workers)
++        _flush()
++        print("[ckpt] reproduction written", flush=True)
+ 
+ 
+ if __name__ == "__main__":
+diff --git a/src/r2egym/agenthub/verifiers/run_regression_tests.py b/src/r2egym/agenthub/verifiers/run_regression_tests.py
+index 3c0c776..77b2249 100644
+--- a/src/r2egym/agenthub/verifiers/run_regression_tests.py
++++ b/src/r2egym/agenthub/verifiers/run_regression_tests.py
+@@ -29,7 +29,7 @@ def compute_regression_output(trajectory: Trajectory, mode="modeloutput"):
+     ds = trajectory.ds
+     env_args = EnvArgs(ds=ds)
+     logger = setup_logging(f"REGRESSION_{docker_image}", console=False)
+-    env = RepoEnv(env_args, logger=logger)
++    env = RepoEnv(env_args, logger=logger, backend="apptainer")
+     env.reset()
+     env.add_commands(agent_args.command_files)
+ 
+diff --git a/src/r2egym/agenthub/verifiers/run_reproduction_tests.py b/src/r2egym/agenthub/verifiers/run_reproduction_tests.py
+index 162d82c..d75430c 100644
+--- a/src/r2egym/agenthub/verifiers/run_reproduction_tests.py
++++ b/src/r2egym/agenthub/verifiers/run_reproduction_tests.py
+@@ -1,5 +1,6 @@
+ import os
+ import fire
++import hashlib
+ import glob
+ import json
+ import math
+@@ -51,7 +52,7 @@ def run_test_patch(ds, test_patch, patch):
+     try:
+         name = ds["docker_image"].replace("/", "_") + str(hash(patch + test_patch))
+         env_args = EnvArgs(ds, docker_image=ds["docker_image"])
+-        env = RepoEnv(env_args, logger=custom_logger)  # , backend="kubernetes")
++        env = RepoEnv(env_args, logger=custom_logger, backend="apptainer")
+         env.add_commands(agent_args.command_files)
+         if test_patch:
+             out, err = env.runtime.apply_patch(test_patch)
+@@ -92,6 +93,80 @@ def run_test_patch(ds, test_patch, patch):
+         env.close()
+ 
+ 
++_stop = None
++
++
++def _set_stop(event):
++    global _stop
++    _stop = event
++
++
++def process_issue_group(args, timeout=600, max_retries=2, group_budget=None):
++    """All of one task instance's test patches in one sandbox, since copying the
++    sandbox costs more than a test. The tree is restored with
++    `git checkout . && git clean -fd` between patches: a test patch creates files
++    (test_issue.py) that a reverse apply need not remove, and a partly applied
++    patch cannot be reversed.
++    """
++    if _stop is not None and _stop.is_set():      # after Ctrl-C, groups already handed to a worker do not run
++        return []
++    ds, items, patch = args
++    img = ds["docker_image"]
++    out = []
++    for attempt in range(max_retries):
++        env = None
++        try:
++            name = f'{img.replace("/", "_")}_grp{os.getpid()}'
++            custom_logger = setup_logging(
++                name=name,
++                log_file=f"run_logs/run_reproduction_tests/{name}.log",
++                console=False, level=INFO)
++            env = RepoEnv(EnvArgs(ds, docker_image=img), logger=custom_logger,
++                          backend="apptainer")
++            env.add_commands(agent_args.command_files)
++            out = []
++            # Every test patch gets the per-test timeout; the group budget only
++            # guards against a sandbox that stops responding.
++            budget = group_budget or (timeout * len(items) + 900)
++            deadline = time.time() + budget
++            for test_patch, test_idx in items:
++                if time.time() > deadline:
++                    custom_logger.error(f"group budget exhausted before idx {test_idx}")
++                    out.append((img, test_idx, 0))
++                    continue
++                env.runtime.run("git checkout . && git clean -fd")
++                if not test_patch:
++                    out.append((img, test_idx, 0))
++                    continue
++                o, err = env.runtime.apply_patch(test_patch)
++                if err != "0":
++                    custom_logger.error(f"test patch apply err on idx {test_idx}")
++                if patch:
++                    o, err = env.runtime.apply_patch(patch)
++                    if err != "0":
++                        custom_logger.error(f"solution apply err on idx {test_idx}")
++                o, err = env.runtime.run(
++                    "execute_bash --cmd 'python3 test_issue.py -v'", timeout=timeout)
++                if err == "-1" and "took too long" in o:
++                    # the runtime reports a timeout by returning a message; a test
++                    # that times out scores 0
++                    custom_logger.error(f"test timed out on idx {test_idx}")
++                    out.append((img, test_idx, 0))
++                    continue
++                out.append((img, test_idx, o.count("resolved")))
++            return out
++        except Exception as e:
++            logger.error(f"group attempt {attempt+1} failed for {img}: {e}")
++        finally:
++            if env is not None:
++                try:
++                    env.runtime.close()
++                except Exception:
++                    pass
++    # every attempt failed: report zeros, same convention as process_single_task
++    return [(img, idx, 0.0) for _, idx in items]
++
++
+ def process_single_task(args, timeout=600, max_retries=3):
+     ds, test_patch, patch, test_index = args
+ 
+@@ -147,11 +222,23 @@ def process_single_task(args, timeout=600, max_retries=3):
+ 
+ 
+ def load_reproduction_tests():
+-    ds = (
+-        load_dataset("R2E-Gym/R2E-TestgenAgent-Patches", split="train")
+-        .to_pandas()
+-        .set_index("docker_image")
+-    )
++    """Generated test patches for the reproduction-test stage, one row per task instance.
++
++    R2E_TESTGEN_PATCHES may point at a parquet with the columns docker_image and
++    test_patches (a JSON list of the instance's test patches); otherwise the
++    released R2E-Gym/R2E-TestgenAgent-Patches are used. Instances without a row
++    get no reproduction tests.
++    """
++    path = os.environ.get("R2E_TESTGEN_PATCHES")
++    if not path:
++        return (
++            load_dataset("R2E-Gym/R2E-TestgenAgent-Patches", split="train")
++            .to_pandas()
++            .set_index("docker_image")
++        )
++    import pandas as _pd
++    ds = _pd.read_parquet(path).set_index("docker_image")
++    print(f"[testgen] test patches for {len(ds)} docker_images from {path}")
+     return ds
+ 
+ 
+@@ -171,10 +258,53 @@ def add_reproduction_tests(trajectories: list[Trajectory], max_workers: int = 32
+                     (trajectory.ds, test_patch, trajectory.true_output_patch, test_idx)
+                 )
+ 
+-    with ProcessPoolExecutor(max_workers=max_workers) as ex:
+-        results = list(
+-            tqdm(ex.map(process_single_task, all_tasks), total=len(all_tasks))
+-        )
++    # Optional checkpoint (R2E_REPRO_CKPT): each result is appended as it lands,
++    # keyed by (docker_image, test index, candidate patch, test patch), and a restart skips
++    # what is already recorded.
++    digest = lambda patch: hashlib.sha1((patch or "").encode()).hexdigest()
++    ckpt_path = os.environ.get("R2E_REPRO_CKPT")
++    done = {}
++    if ckpt_path and os.path.exists(ckpt_path):
++        with open(ckpt_path) as f:
++            for line in f:
++                try:
++                    r = json.loads(line)
++                    done[(r["img"], r["idx"], r["patch"], r.get("test"))] = r["res"]
++                except Exception:
++                    continue          # e.g. a torn last line from a killed process
++
++    key = lambda t: (t[0]["docker_image"], t[3], digest(t[2]), digest(t[1]))
++    test_digest = {(t[0]["docker_image"], t[3]): digest(t[1]) for t in all_tasks}
++    todo = [t for t in all_tasks if key(t) not in done]
++    # one unit of work per task instance, not per test patch: see process_issue_group
++    groups = {}
++    for ds_, tp, pt, idx in todo:
++        groups.setdefault(ds_["docker_image"], [ds_, [], pt])[1].append((tp, idx))
++    units = [(g[0], g[1], g[2]) for g in groups.values()]
++    print(f"[ckpt] {len(all_tasks)} tasks, {len(todo)} remaining "
++          f"in {len(units)} sandbox groups", flush=True)
++
++    results = [(t[0]["docker_image"], t[3], done[key(t)]) for t in all_tasks if key(t) in done]
++    if units:
++        ck = open(ckpt_path, "a", buffering=1) if ckpt_path else None
++        stop = mp.Event()
++        with ProcessPoolExecutor(max_workers=max_workers, initializer=_set_stop, initargs=(stop,)) as ex:
++            futs = {ex.submit(process_issue_group, u): digest(u[2]) for u in units}
++            try:
++                for fut in tqdm(as_completed(futs), total=len(futs)):
++                    for out in fut.result():
++                        results.append(out)
++                        if ck:
++                            ck.write(json.dumps(
++                                {"img": out[0], "idx": out[1], "patch": futs[fut],
++                                 "test": test_digest[(out[0], out[1])], "res": out[2]}) + "\n")
++            except BaseException:
++                stop.set()                  # on Ctrl-C, the groups not started yet do not run
++                for fut in futs:
++                    fut.cancel()
++                raise
++        if ck:
++            ck.close()
+ 
+     # defaultdict(defaultdict(int))
+     results_dict = defaultdict(lambda: defaultdict(int))
